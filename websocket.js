@@ -1,11 +1,4 @@
 export default class WebSocketJS {
-    static State = {
-        Closed: 'closed',
-        Opening: 'opening',
-        Open: 'open',
-        Closing: 'closing',
-    };
-
     onbin(b) { }
     ontext(t) { }
 
@@ -17,7 +10,7 @@ export default class WebSocketJS {
     constructor(params = {}) {
         const def = {
             url: undefined,
-            ip: "localhost",
+            host: "localhost",
             port: 81,
             path: "/",
             proto: undefined,
@@ -28,39 +21,42 @@ export default class WebSocketJS {
         };
 
         this.cfg = { ...def, ...params };
+        if (params.host === undefined && params.ip !== undefined) this.cfg.host = params.ip;
     }
 
     config(params = {}) {
         this.cfg = { ...this.cfg, ...params };
+        if (params.host === undefined && params.ip !== undefined) this.cfg.host = params.ip;
     }
 
     opened() {
-        return this._state === WebSocketJS.State.Open &&
+        return this._state === 'open' &&
             this.ws &&
             this.ws.readyState === WebSocket.OPEN;
     }
 
     async open() {
         if (this.opened()) return true;
-        if (this._openPromise) return this._openPromise;
-
         if (this._closePromise) {
             await this._closePromise;
             if (this.opened()) return true;
         }
+        if (this._openPromise) return this._openPromise;
 
         if (this.cfg.reconnect) this.retry = true;
 
         const promise = this._connect();
         this._openPromise = promise;
-        const result = await promise;
-        if (this._openPromise === promise) this._openPromise = null;
-        return result;
+        try {
+            return await promise;
+        } finally {
+            if (this._openPromise === promise) this._openPromise = null;
+        }
     }
 
     _getUrl() {
         if (this.cfg.url) return this.cfg.url;
-        const proto = this.cfg.secure || location.protocol === "https:"
+        const proto = this.cfg.secure || globalThis.location?.protocol === "https:"
             ? "wss"
             : "ws";
         const port = this.cfg.port === undefined || this.cfg.port === null || this.cfg.port === ""
@@ -69,11 +65,13 @@ export default class WebSocketJS {
         const path = this.cfg.path
             ? (this.cfg.path.startsWith("/") ? this.cfg.path : `/${this.cfg.path}`)
             : "/";
-        return `${proto}://${this.cfg.ip}${port}${path}`;
+        const host = this.cfg.host.includes(':') && !this.cfg.host.startsWith('[')
+            ? `[${this.cfg.host}]` : this.cfg.host;
+        return `${proto}://${host}${port}${path}`;
     }
 
     _connect() {
-        this._change(WebSocketJS.State.Opening);
+        this._change('opening');
 
         let socket;
         try {
@@ -83,7 +81,7 @@ export default class WebSocketJS {
                 : new WebSocket(url);
         } catch (e) {
             this._error(e);
-            this._change(WebSocketJS.State.Closed);
+            this._change('closed');
             this._scheduleReconnect();
             return Promise.resolve(false);
         }
@@ -93,21 +91,25 @@ export default class WebSocketJS {
 
         let resolveOpen;
         let openPending = true;
+        let timeout = null;
         const result = new Promise(resolve => resolveOpen = resolve);
         const finishOpen = (value) => {
             if (!openPending) return;
             openPending = false;
+            clearTimeout(timeout);
+            if (this._finishOpen === finishOpen) this._finishOpen = null;
             resolveOpen(value);
         };
+        this._finishOpen = finishOpen;
 
-        const timeout = this.cfg.connectTimeout
+        timeout = this.cfg.connectTimeout
             ? setTimeout(() => {
                 if (socket.readyState === WebSocket.CONNECTING) {
                     this._error('Open timeout');
                     finishOpen(false);
                     if (this.ws === socket) this.ws = null;
                     try { socket.close(); } catch (e) { }
-                    this._change(WebSocketJS.State.Closed);
+                    this._change('closed');
                     this._finishClose(false);
                     this._scheduleReconnect();
                 }
@@ -119,12 +121,12 @@ export default class WebSocketJS {
 
             clearTimeout(timeout);
 
-            if (this._state === WebSocketJS.State.Closing) {
+            if (this._state === 'closing') {
                 socket.close();
                 return;
             }
 
-            this._change(WebSocketJS.State.Open);
+            this._change('open');
             finishOpen(true);
         };
 
@@ -135,7 +137,7 @@ export default class WebSocketJS {
             if (this.ws !== socket) return;
 
             this.ws = null;
-            this._change(WebSocketJS.State.Closed, e.code, e.reason, e.wasClean);
+            this._change('closed', e.code, e.reason, e.wasClean);
             this._finishClose(true);
             this._scheduleReconnect();
         };
@@ -173,14 +175,16 @@ export default class WebSocketJS {
         this.retry = false;
         clearTimeout(this._retryTimer);
         this._retryTimer = null;
+        // открытие завершается даже если браузер не пришлёт событие close
+        this._finishOpen?.(false);
 
         if (!this.ws) {
-            this._change(WebSocketJS.State.Closed);
+            this._change('closed');
             return true;
         }
         if (this._closePromise) return this._closePromise;
 
-        this._change(WebSocketJS.State.Closing);
+        this._change('closing');
 
         const socket = this.ws;
         const promise = new Promise(resolve => this._closeResolve = resolve);
@@ -188,7 +192,7 @@ export default class WebSocketJS {
         this._closeTimer = this.cfg.closeTimeout
             ? setTimeout(() => {
                 if (this.ws === socket) this.ws = null;
-                this._change(WebSocketJS.State.Closed, 1006, 'Close timeout', false);
+                this._change('closed', 1006, 'Close timeout', false);
                 this._finishClose(false);
             }, this.cfg.closeTimeout)
             : null;
@@ -198,7 +202,7 @@ export default class WebSocketJS {
         } catch (e) {
             this._error(e);
             if (this.ws === socket) this.ws = null;
-            this._change(WebSocketJS.State.Closed);
+            this._change('closed');
             this._finishClose(false);
         }
 
@@ -211,6 +215,21 @@ export default class WebSocketJS {
 
     sendText(text) {
         return this._send(text);
+    }
+
+    // ждёт опустошения буфера именно текущего соединения, не подтверждения доставки
+    async drain(timeout = 5000) {
+        const socket = this.ws;
+        const started = Date.now();
+        while (this.ws === socket && this.opened()) {
+            if (!(socket.bufferedAmount > 0)) return true;
+            if (timeout > 0 && Date.now() - started >= timeout) {
+                this._error(new Error('Send buffer timeout'));
+                return false;
+            }
+            await new Promise(resolve => setTimeout(resolve, 4));
+        }
+        return false;
     }
 
     _send(data) {
@@ -227,8 +246,9 @@ export default class WebSocketJS {
 
     ws = null;
     retry = false;
-    _state = WebSocketJS.State.Closed;
+    _state = 'closed';
     _openPromise = null;
+    _finishOpen = null;
     _closePromise = null;
     _closeResolve = null;
     _closeTimer = null;
@@ -252,7 +272,7 @@ export default class WebSocketJS {
     }
 
     _error(e) {
-        this.onerror('[WS] ' + (e?.message || e?.type || e));
+        this.onerror(e instanceof Error ? e : new Error(e?.message || e?.type || String(e)));
     }
 
     _change(s, ...args) {
@@ -262,11 +282,11 @@ export default class WebSocketJS {
         this.onchange(s);
 
         switch (s) {
-            case WebSocketJS.State.Open:
+            case 'open':
                 this.onopen();
                 break;
 
-            case WebSocketJS.State.Closed:
+            case 'closed':
                 this.onclose(...args);
                 break;
         }
