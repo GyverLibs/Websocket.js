@@ -27,6 +27,13 @@ export default class WebSocketJS {
     config(params = {}) {
         this.cfg = { ...this.cfg, ...params };
         if (params.host === undefined && params.ip !== undefined) this.cfg.host = params.ip;
+        if ('reconnect' in params) {
+            const pending = this._retryTimer !== null;
+            clearTimeout(this._retryTimer);
+            this._retryTimer = null;
+            this.retry = params.reconnect > 0 && (pending || this._state === 'open' || this._state === 'opening');
+            if (pending) this._scheduleReconnect();
+        }
     }
 
     opened() {
